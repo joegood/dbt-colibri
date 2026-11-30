@@ -123,6 +123,28 @@ def test_outer_apply_subquery_traces_into_apply(tmp_path):
     assert _parents(result, stg, "acad_career") == {(land, "acad_career")}
 
 
+def test_long_union_all_chain_does_not_overflow_the_stack(tmp_path):
+    # dbt_utils.date_spine on SQL Server compiles to one SELECT per day.
+    spine = " union all\n".join(
+        f"select '2000-01-{(i % 28) + 1:02d}' as date_day" for i in range(3000)
+    )
+    land = "model.vault.landing_term"
+    cal = "model.vault.Calendar"
+    cal_sql = (
+        f"with raw_spine as (\n{spine}\n)\n"
+        "select cast(r.date_day as datetime2(7)) as snapshot_date, t.[TERM]\n"
+        "  from raw_spine r\n"
+        '  cross join "DV"."stg"."landing_term" t'
+    )
+    nodes = {land: _node(land, "select 1 as TERM"), cal: _node(cal, cal_sql, depends_on=[land])}
+    catalog = {land: _cat(land, ["TERM"]), cal: _cat(cal, ["snapshot_date", "TERM"])}
+    _, result = _run(tmp_path, nodes, catalog)
+
+    assert result["errors"] == []
+    assert result["lineage"]["parents"][cal]["snapshot_date"] == []
+    assert _parents(result, cal, "term") == {(land, "term")}
+
+
 def test_trailing_semicolon_and_comment_still_parse(tmp_path):
     land = "model.vault.landing_term"
     t1 = "model.vault.Term_T1"

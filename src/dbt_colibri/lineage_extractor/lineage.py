@@ -185,6 +185,24 @@ def _set_operation_scopes(scope: Scope) -> t.List[Scope]:
     return branches or []
 
 
+def _set_operation_leaves(scope: Scope) -> t.Iterator[Scope]:
+    """Yield the non-set-operation branch scopes of a set operation, left to right.
+
+    sqlglot nests ``a UNION b UNION c`` left-deep, so a long chain (a date
+    spine of thousands of ``select ... union all`` rows) is thousands of
+    levels deep. Recursing through ``to_node`` once per level overflows
+    Python's stack; walking the nesting with an explicit stack does not.
+    Every branch attaches to the same upstream node either way.
+    """
+    stack = list(reversed(_set_operation_scopes(scope)))
+    while stack:
+        branch = stack.pop()
+        if isinstance(branch.expression, exp.SetOperation):
+            stack.extend(reversed(_set_operation_scopes(branch)))
+        else:
+            yield branch
+
+
 def to_node(
     column: str | int,
     scope: Scope,
@@ -267,7 +285,7 @@ def to_node(
         if index == -1:
             raise ValueError(f"Could not find {column} in {scope.expression}")
 
-        for s in _set_operation_scopes(scope):
+        for s in _set_operation_leaves(scope):
             to_node(
                 index,
                 scope=s,
