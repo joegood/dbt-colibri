@@ -74,6 +74,12 @@ class DbtColumnLineageExtractor:
             f"{self._EPHEMERAL_CTE_PREFIX}{entry['name']}".lower(): nid
             for nid, entry in self._ephemeral_registry.items()
         }
+        # Models whose columns come from compiled SQL instead of catalog.json:
+        # every ephemeral, plus any materialized model that has compiled SQL but
+        # is absent from the catalog (dropped after the run, e.g. transient
+        # helper tables, or not built in the docs-generate target).
+        self._sql_column_registry = dict(self._ephemeral_registry)
+        self._sql_column_registry.update(self._build_catalog_missing_registry())
         # Process selected models
         self.colibri_version = self._get_colibri_version()
         # Respect user-provided selection; otherwise default to all model/snapshot nodes
@@ -135,9 +141,18 @@ class DbtColumnLineageExtractor:
                 f"{len(ephemeral_missing)}/{len(all_models)} ephemeral models not in catalog (columns derived from SQL)."
             )
         if self.catalog_missing_models:
-            self.logger.error(
-                f"{len(self.catalog_missing_models)}/{len(all_models)} non-ephemeral models missing from catalog."
-            )
+            derived = self.catalog_missing_models & set(self._sql_column_registry)
+            underived = self.catalog_missing_models - derived
+            if derived:
+                self.logger.warning(
+                    f"{len(derived)}/{len(all_models)} non-ephemeral models missing from catalog; "
+                    f"columns derived from compiled SQL."
+                )
+            if underived:
+                self.logger.error(
+                    f"{len(underived)}/{len(all_models)} non-ephemeral models missing from catalog "
+                    f"and without compiled SQL."
+                )
 
     def _get_colibri_version(self):
         try:
@@ -370,11 +385,11 @@ class DbtColumnLineageExtractor:
             columns = self.catalog["nodes"][node]["columns"]
         elif node in self.catalog["sources"]:
             columns = self.catalog["sources"][node]["columns"]
-        elif node in self._ephemeral_registry:
+        elif node in self._sql_column_registry:
             columns = self._resolve_ephemeral_columns(node)
             if not columns:
                 self.logger.warning(
-                    f"Ephemeral node {node} produced no columns from SQL parsing"
+                    f"Node {node} is not in the catalog and produced no columns from SQL parsing"
                 )
             return [self._resolve_column_name(col, node) for col in columns.keys()]
         else:
@@ -403,7 +418,7 @@ class DbtColumnLineageExtractor:
                 parent_catalog["nodes"][parent] = self.catalog["nodes"][parent]
             elif parent in self.catalog.get("sources", {}):
                 parent_catalog["sources"][parent] = self.catalog["sources"][parent]
-            elif parent in self._ephemeral_registry:
+            elif parent in self._sql_column_registry:
                 parent_catalog["nodes"][parent] = self._ephemeral_catalog_entry(parent)
             else:
                 if parent in parent_nodes:
@@ -436,9 +451,35 @@ class DbtColumnLineageExtractor:
             }
         return registry
 
+    def _build_catalog_missing_registry(self):
+        """Index materialized models that have compiled SQL but no catalog entry.
+
+        Same entry shape as ``_build_ephemeral_registry``, so the SQL-based
+        column resolution used for ephemerals applies to them too.
+        """
+        registry = {}
+        catalog_nodes = self.catalog.get("nodes", {})
+        for node_id, node in self.manifest.get("nodes", {}).items():
+            if node.get("resource_type") not in ("model", "snapshot"):
+                continue
+            if node.get("config", {}).get("materialized") == "ephemeral":
+                continue
+            if node_id in catalog_nodes or not node.get("compiled_code"):
+                continue
+            registry[node_id] = {
+                "unique_id": node_id,
+                "database": node.get("database"),
+                "schema": node.get("schema"),
+                "name": node.get("alias") or node.get("identifier") or node.get("name"),
+                "compiled_code": node.get("compiled_code") or "",
+                "depends_on": (node.get("depends_on") or {}).get("nodes", []),
+                "columns": None,
+            }
+        return registry
+
     def _ephemeral_catalog_entry(self, node_id):
-        """Return a catalog-shaped dict for an ephemeral node."""
-        entry = self._ephemeral_registry[node_id]
+        """Return a catalog-shaped dict for a node whose columns come from SQL."""
+        entry = self._sql_column_registry[node_id]
         columns = self._resolve_ephemeral_columns(node_id)
         return {
             "unique_id": node_id,
@@ -458,7 +499,7 @@ class DbtColumnLineageExtractor:
         resolve B first so its column list expands A's star.  Cycles are
         defended against with a visiting set.
         """
-        entry = self._ephemeral_registry.get(node_id)
+        entry = self._sql_column_registry.get(node_id)
         if entry is None:
             return {}
         if entry["columns"] is not None:
@@ -485,7 +526,7 @@ class DbtColumnLineageExtractor:
                 parent_catalog["nodes"][parent] = self.catalog["nodes"][parent]
             elif parent in self.catalog.get("sources", {}):
                 parent_catalog["sources"][parent] = self.catalog["sources"][parent]
-            elif parent in self._ephemeral_registry:
+            elif parent in self._sql_column_registry:
                 # Recurse, then synthesize the catalog entry from the result.
                 self._resolve_ephemeral_columns(parent, _visiting=_visiting)
                 parent_catalog["nodes"][parent] = self._ephemeral_catalog_entry(parent)

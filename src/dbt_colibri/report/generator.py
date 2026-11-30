@@ -201,7 +201,9 @@ class DbtColibriReportGenerator:
                     if manifest_columns[col_lc].get("meta"):
                         entry["meta"] = manifest_columns[col_lc]["meta"]
                 columns[col_key] = entry
-        elif not catalog_data and node_id in self.extractor._ephemeral_registry:
+        elif not catalog_data and node_id in getattr(
+            self.extractor, "_sql_column_registry", self.extractor._ephemeral_registry
+        ):
             resolved = self.extractor._resolve_ephemeral_columns(node_id)
             for col, val in resolved.items():
                 col_lc = col.lower()

@@ -1,5 +1,6 @@
 import re
 import threading
+import sqlglot
 from sqlglot import exp
 from sqlglot.errors import ParseError
 from sqlglot.lineage import maybe_parse
@@ -21,12 +22,31 @@ def parse_sql(sql, dialect):
     demoted to a plain identifier.
     """
     try:
+        if isinstance(sql, str):
+            single = _parse_single_statement(sql, dialect)
+            if single is not None:
+                return single
         return maybe_parse(sql, dialect=dialect)
     except ParseError:
         recovered = _parse_with_top_as_identifier(sql, dialect)
         if recovered is not None:
             return recovered
         raise
+
+
+def _parse_single_statement(sql, dialect):
+    """Parse *sql*, ignoring empty statements left by a trailing ``;``.
+
+    A model that ends in ``;`` followed by a comment (``select ...;\\n/* notes */``)
+    parses as a SELECT plus an empty statement, and ``maybe_parse`` then hands
+    back the empty one ("SQL must be SELECT"). Returns the one real statement,
+    or ``None`` when there are several (or none), leaving those to the caller.
+    """
+    statements = [
+        s for s in sqlglot.parse(sql, dialect=dialect)
+        if s is not None and not isinstance(s, exp.Semicolon)
+    ]
+    return statements[0] if len(statements) == 1 else None
 
 
 def _parse_with_top_as_identifier(sql, dialect):

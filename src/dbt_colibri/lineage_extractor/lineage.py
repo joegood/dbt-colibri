@@ -173,6 +173,18 @@ _RANK_TO_LINEAGE: dict[int, str] = {v: k for k, v in _LINEAGE_RANK.items()}
 def _max_lineage(a: str, b: str) -> str:
     return _RANK_TO_LINEAGE[max(_LINEAGE_RANK.get(a, 0), _LINEAGE_RANK.get(b, 0))]
 
+def _set_operation_scopes(scope: Scope) -> t.List[Scope]:
+    """Branch scopes of a UNION/INTERSECT/EXCEPT scope, across sqlglot versions.
+
+    sqlglot renamed ``Scope.union_scopes`` to ``Scope.set_operation_scopes``
+    after 30.0.x, so read whichever attribute this version provides.
+    """
+    branches = getattr(scope, "set_operation_scopes", None)
+    if branches is None:
+        branches = getattr(scope, "union_scopes", None)
+    return branches or []
+
+
 def to_node(
     column: str | int,
     scope: Scope,
@@ -215,6 +227,26 @@ def to_node(
                 trim_selects=trim_selects,
                 visited=visited
             )
+    if isinstance(scope.expression, exp.Lateral):
+        # T-SQL CROSS/OUTER APPLY (subquery) and LATERAL (subquery): the lateral
+        # scope has no selects of its own; the projection lives in the wrapped
+        # query, which sqlglot registers as a child subquery scope. Continue
+        # there so lineage reaches the tables inside the apply.
+        inner = scope.expression.this
+        inner_query = inner.unnest() if isinstance(inner, exp.Subquery) else inner
+        for source in scope.subquery_scopes:
+            if source.expression is inner_query:
+                return to_node(
+                    column,
+                    scope=source,
+                    dialect=dialect,
+                    scope_name=scope_name,
+                    upstream=upstream,
+                    source_name=source_name,
+                    reference_node_name=reference_node_name,
+                    trim_selects=trim_selects,
+                    visited=visited,
+                )
     if isinstance(scope.expression, exp.SetOperation):
         name = type(scope.expression).__name__.upper()
         upstream = upstream or Node(name=name, source=scope.expression, expression=select)
@@ -235,7 +267,7 @@ def to_node(
         if index == -1:
             raise ValueError(f"Could not find {column} in {scope.expression}")
 
-        for s in scope.union_scopes:
+        for s in _set_operation_scopes(scope):
             to_node(
                 index,
                 scope=s,
